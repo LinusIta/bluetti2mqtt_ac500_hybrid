@@ -38,11 +38,18 @@ UPS = {"CUSTOMIZED":1, "PV_PRIORITY":2, "STANDARD":3, "TIME_CONTROL":4}
 DISPLAY = {"THIRTY_SECONDS":2, "ONE_MINUTE":3, "FIVE_MINUTES":4, "NEVER":5,
            "30 S":2, "1 MIN":3, "5 MIN":4, "30 SECONDS":2, "1 MINUTE":3, "5 MINUTES":4}
 DISPLAY_NAMES = {2:"THIRTY_SECONDS",3:"ONE_MINUTE",4:"FIVE_MINUTES",5:"NEVER"}
-BLE_READS = [(43,1),(41,1),(72,1),(73,1),(75,1),(76,1),(78,1),(79,1),
-             (86,1),(87,1),(88,1),(91,2),(170,3),
-             (3001,1),(3007,1),(3008,1),(3011,1),(3013,1),
-             (3015,2),(3019,1),(3061,1)]
+BLE_READS = [(43,1),(41,1),(39,1),
+             (70,3),(73,3),(76,3),(79,2),
+             (86,3),(91,2),(170,3),
+             (3001,1),(3007,2),(3011,1),(3013,1),
+             (3015,2),(3019,1),(3061,1),(3004,2)]
 LEGACY = {
+    "dc_output_power":(39,0),
+    "internal_ac_voltage":(71,1),
+    "internal_ac_frequency":(74,2),
+    "ac_input_frequency":(80,2),
+    "dc_input_current1":(88,1),
+    "ac_input_voltage":(77,1),
     "power_generation":(41,1), "internal_current_one":(72,1),
     "internal_power_one":(73,0), "internal_current_two":(75,1),
     "internal_power_two":(76,0), "internal_current_three":(78,1),
@@ -312,6 +319,13 @@ class Bridge:
                     if addr in raw and not (name == "total_battery_voltage"
                                            and self.cfg.get("modbus_host")):
                         self.state(name, raw[addr] / (10**places) if places else raw[addr])
+                if 3004 in raw:
+                    self.state("split_phase_on", "ON" if raw[3004] else "OFF")
+                if 3005 in raw:
+                    self.state("split_phase_machine_mode", {0:"SLAVE",1:"MASTER"}.get(raw[3005], str(raw[3005])))
+                if 70 in raw:
+                    modes = {0:"STOP",1:"INVERTER_OUTPUT",2:"BYPASS_OUTPUT_C",3:"BYPASS_OUTPUT_D",4:"LOAD_MATCHING"}
+                    self.state("ac_output_mode", modes.get(raw[70], str(raw[70])))
                 if 43 in raw and not self.cfg.get("modbus_host"):
                     self.state("total_battery_percent", raw[43])
                     self.state("battery_soc", raw[43])
@@ -382,8 +396,6 @@ class Bridge:
                           "total_battery_current":battery[1]/10,
                           "dc_input_power1":pv1[0], "dc_input_voltage1":pv1[1]/10,
                           "dc_input_power2":pv2}
-                if freq:
-                    states["ac_input_frequency"] = freq/100
                 for field,value in states.items():
                     self.state(field,value)
                 for address,value in ((3007,ac_switch),(3008,dc_switch),
