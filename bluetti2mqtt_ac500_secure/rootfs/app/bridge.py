@@ -97,13 +97,9 @@ class Bridge:
     def ble_failure(self):
         self.ble_failures += 1
         now = time.monotonic()
-        if self.ble_failures < 3 or self.recovery_resetting:
+        if self.ble_failures < 3 or self.recovery_resetting or self.recovery_open:
             return
-        # One alert per incident; renew an unused token only after expiry.
-        if self.recovery_token and now - self.recovery_issued < 900:
-            return
-        if now - self.recovery_last_reset < 600:
-            return
+        # One alert per outage. Token remains valid until recovery or use.
         self.recovery_token = secrets.token_hex(12)
         self.recovery_open = True
         self.recovery_issued = now
@@ -132,10 +128,11 @@ class Bridge:
             return
         if (self.recovery_resetting or self.recovery_token is None
                 or not secrets.compare_digest(token, self.recovery_token)
-                or now - self.recovery_issued > 900
                 or now - self.recovery_last_reset < 600):
             LOG.warning("Bluetooth reset request denied: stale/invalid token or cooldown")
             self.recovery_event("reset_denied", reason="expired_or_cooldown")
+            return
+        if not self.recovery_open:
             return
         if self.writer_busy or not self.queue.empty():
             LOG.warning("Bluetooth reset deferred: pending BLE write")
@@ -350,7 +347,7 @@ class Bridge:
             else:
                 failures = 0
                 # Only a full, nonempty read proves the BLE link recovered.
-                if len(raw) >= 20:
+                if len(raw) == sum(count for _, count in BLE_READS):
                     self.ble_success()
                 await asyncio.sleep(interval)
 
