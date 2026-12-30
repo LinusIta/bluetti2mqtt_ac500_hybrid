@@ -91,6 +91,7 @@ class Bridge:
                                 client_id="bluetti-secure-" + self.serial)
         if cfg.get("mqtt_username"):
             self.mqtt.username_pw_set(cfg["mqtt_username"], cfg.get("mqtt_password",""))
+        self.mqtt.will_set(self.prefix + "ble_available", "OFF", qos=1, retain=True)
         self.mqtt.on_connect = self.on_connect
         self.mqtt.on_message = self.on_message
 
@@ -101,6 +102,7 @@ class Bridge:
 
     def ble_failure(self):
         self.ble_ready = False
+        self.state("ble_available", "OFF")
         self.pending.clear()
         while not self.queue.empty():
             self.queue.get_nowait()
@@ -123,6 +125,7 @@ class Bridge:
 
     def ble_success(self):
         self.ble_ready = True
+        self.state("ble_available", "ON")
         self.ble_failures = 0
         if self.recovery_open:
             self.recovery_open = False
@@ -176,6 +179,7 @@ class Bridge:
         client.subscribe(self.command_prefix + "+", qos=1)
         client.subscribe(self.reset_command_topic, qos=1)
         self.loop.call_soon_threadsafe(self.discovery)
+        self.loop.call_soon_threadsafe(lambda: self.state("ble_available", "ON" if self.ble_ready else "OFF"))
 
     def on_message(self, _client, _userdata, message):
         if message.retain:
@@ -223,6 +227,12 @@ class Bridge:
             return
         device = {"identifiers":[self.serial], "manufacturer":"Bluetti",
                   "model":"AC500", "name":"AC500 " + self.serial}
+        self.mqtt.publish(
+            f"homeassistant/binary_sensor/{self.serial}_ble_available/config",
+            json.dumps({"name": "BLE Available", "unique_id": f"{self.serial}_ble_available",
+                        "object_id": "AC500_ble_available", "device": device,
+                        "device_class": "connectivity", "state_topic": self.prefix + "ble_available",
+                        "payload_on": "ON", "payload_off": "OFF"}), qos=1, retain=True)
         for field, (addr, lo, hi) in FIELDS.items():
             if field.startswith("ctrl_"):
                 continue
@@ -377,9 +387,9 @@ class Bridge:
                             "Modbus TCP remains active", delay, failures)
                 await self.wait_ble(delay)
             else:
-                failures = 0
                 # Only a full, nonempty read proves the BLE link recovered.
                 if len(raw) == sum(count for _, count in BLE_READS):
+                    failures = 0
                     self.ble_success()
                 await self.wait_ble(interval)
 
@@ -488,6 +498,7 @@ class Bridge:
                 job.cancel()
             await asyncio.gather(*jobs,return_exceptions=True)
             await self.ble.close()
+            self.state("ble_available", "OFF")
             self.mqtt.loop_stop()
             self.mqtt.disconnect()
 
