@@ -70,6 +70,11 @@ class Bridge:
         )
         self.loop = asyncio.get_running_loop()
         self.queue = asyncio.Queue(maxsize=100)
+        self.ble_io_lock = asyncio.Lock()
+        self.ble_ready = False
+        self.ble_wake = asyncio.Event()
+        self.pending = {}
+        self.last_drop_log = -60.0
         self.stop = asyncio.Event()
         self.power_refresh_requested = asyncio.Event()
         self.tcp_io_lock = asyncio.Lock()
@@ -95,6 +100,11 @@ class Bridge:
                           qos=1, retain=False)
 
     def ble_failure(self):
+        self.ble_ready = False
+        self.pending.clear()
+        while not self.queue.empty():
+            self.queue.get_nowait()
+            self.queue.task_done()
         self.ble_failures += 1
         now = time.monotonic()
         if self.ble_failures < 3 or self.recovery_resetting or self.recovery_open:
@@ -112,6 +122,7 @@ class Bridge:
                   "recovery authorization requested", self.ble_failures)
 
     def ble_success(self):
+        self.ble_ready = True
         self.ble_failures = 0
         if self.recovery_open:
             self.recovery_open = False
@@ -134,7 +145,7 @@ class Bridge:
             return
         if not self.recovery_open:
             return
-        if self.writer_busy or not self.queue.empty():
+        if self.writer_busy:
             LOG.warning("Bluetooth reset deferred: pending BLE write")
             self.recovery_event("reset_denied", reason="pending_write")
             return
@@ -143,7 +154,8 @@ class Bridge:
         self.recovery_last_reset = now
         self.recovery_event("reset_started")
         try:
-            await reset_adapter(self.cfg.get("bluetooth_adapter", "hci0"), self.ble)
+            async with self.ble_io_lock:
+                await reset_adapter(self.cfg.get("bluetooth_adapter", "hci0"), self.ble)
             self.recovery_event("reset_completed")
             LOG.info("User-approved Bluetooth adapter power cycle completed; "
                      "waiting for successful BLE poll")
@@ -152,6 +164,7 @@ class Bridge:
             self.recovery_event("reset_failed", reason=type(exc).__name__)
         finally:
             self.recovery_resetting = False
+            self.ble_wake.set()
 
     def state(self, field, value):
         self.mqtt.publish(self.prefix + field, str(value), qos=1, retain=True)
@@ -194,10 +207,16 @@ class Bridge:
         self.loop.call_soon_threadsafe(self.enqueue, field, payload)
 
     def enqueue(self, field, payload):
-        try:
-            self.queue.put_nowait((field, payload))
-        except asyncio.QueueFull:
-            LOG.error("MQTT command queue full; discarded %s", field)
+        if not self.ble_ready or self.recovery_resetting:
+            now = time.monotonic()
+            if now - self.last_drop_log >= 60:
+                LOG.warning("BLE unavailable; discarding new commands (including %s)", field)
+                self.last_drop_log = now
+            return
+        address = FIELDS[field][0]
+        if address not in self.pending:
+            self.queue.put_nowait(address)
+        self.pending[address] = (field, payload, time.monotonic())
 
     def discovery(self):
         if self.cfg.get("ha_config") == "none":
@@ -264,13 +283,22 @@ class Bridge:
 
     async def writer(self):
         while True:
-            field, payload = await self.queue.get()
+            key = await self.queue.get()
+            item = self.pending.pop(key, None)
+            if item is None:
+                self.queue.task_done()
+                continue
+            field, payload, queued_at = item
             self.writer_busy = True
             try:
-                address, value = self.parse(field,payload)
-                LOG.info("FC16 %s -> %s", field, value)
-                confirmed = await self.ble.write_and_verify(
-                    address, value, FIELDS[field][1], FIELDS[field][2])
+                async with self.ble_io_lock:
+                    if not self.ble_ready or self.recovery_resetting or time.monotonic() - queued_at > 30:
+                        LOG.warning("Discarded unavailable or expired BLE command %s", field)
+                        continue
+                    address, value = self.parse(field,payload)
+                    LOG.info("FC16 %s -> %s", field, value)
+                    confirmed = await self.ble.write_and_verify(
+                        address, value, FIELDS[field][1], FIELDS[field][2])
                 self.control_state(address, confirmed)
                 self.ble_success()
                 if address in (3015, 3019) and self.cfg.get("modbus_host"):
@@ -280,11 +308,12 @@ class Bridge:
                     # the requested setpoint as measured power.
                     self.power_refresh_requested.set()
             except Exception as exc:
-                LOG.exception("Secure command %s rejected or unconfirmed", field)
+                LOG.warning("Secure command %s rejected or unconfirmed (%s: %s)", field, type(exc).__name__, exc, exc_info=bool(self.cfg.get("debug")))
                 # A failed BLE connect/read is a link outage, whereas a
                 # device-rejected FC16 value is not necessarily one.
                 if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
                     self.ble_failure()
+                    self.ble_wake.set()
             finally:
                 self.writer_busy = False
                 self.queue.task_done()
@@ -298,10 +327,13 @@ class Bridge:
             try:
                 for start, count in BLE_READS:
                     # Give pending writes priority; they use the same BLE link.
-                    if not self.queue.empty():
+                    if self.ble_ready and not self.queue.empty():
                         break
                     try:
-                        values = await self.ble.read(start, count)
+                        async with self.ble_io_lock:
+                            if self.recovery_resetting:
+                                break
+                            values = await self.ble.read(start, count)
                         raw.update({start+i: n for i, n in enumerate(values)})
                     except Exception as exc:
                         # A connection/handshake/read failure typically affects
@@ -343,13 +375,21 @@ class Bridge:
                 delay = min(120, 15 * (2 ** min(failures - 1, 3)))
                 LOG.warning("BLE poll recovery pause: %d s (failure %d); "
                             "Modbus TCP remains active", delay, failures)
-                await asyncio.sleep(delay)
+                await self.wait_ble(delay)
             else:
                 failures = 0
                 # Only a full, nonempty read proves the BLE link recovered.
                 if len(raw) == sum(count for _, count in BLE_READS):
                     self.ble_success()
-                await asyncio.sleep(interval)
+                await self.wait_ble(interval)
+
+    async def wait_ble(self, delay):
+        try:
+            await asyncio.wait_for(self.ble_wake.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self.ble_wake.clear()
 
     async def tcp_read(self, address, count):
         # AC500 allows few Modbus connections; never overlap our own reads.
